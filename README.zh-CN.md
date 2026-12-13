@@ -22,8 +22,8 @@ DeepSeek Harness **社区插件**：多机 **SSH 隧道** + **SSHManager**，挂
 
 ## 环境要求
 
-- DSH **0.2.1-rc.1+**（0.2 起没有 `webRuntime`；更早宿主请固定 **0.4.6**）
-- **dsh-better-sidebar v0.28**（HTTP 准入与 better-sidebar 一样走 `ctx.connection.requestRejection`）
+- DSH **0.2.2-rc.5+ / 0.3.0+**（HTTP 准入委托给 `ctx.connection.admit`；0.3 已删除 `requestRejection`，未 `inject` 时也读不到 `webRuntime`/`webStartup`）
+- **dsh-better-sidebar v0.28+**（Tab 外壳；路由准入仍归 DSH 的 Connection 服务）
 - Node.js 18+  
 - 能访问目标 SSH 主机  
 

@@ -2,6 +2,21 @@
 
 [English](./CHANGELOG.md) | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.6.0 — 2026-11-22
+
+### Added
+- **Per-host session budget.** One host now holds at most 3 live sessions per project. At the cap the least-recently-used idle session is recycled; when every held session is busy the call is refused with the busy list instead of silently piling up connections.
+- **Idle session reaper.** Sessions with no in-flight work are closed after 10 minutes idle, and disconnected tombstones are dropped, so the registry and the SSH Tunnel panel can no longer accumulate orphaned sessions.
+- **`close_sessions_for_host` SSHManager action** closes every session of one authorized host in a single call.
+- **`[ssh-session]` result footer.** `exec`/`sftp_*` results echo the session id, how it was obtained (reused / created / ephemeral) and the host's live-session count, making the budget visible to the caller.
+
+### Changed
+- **`session_strategy: "new"` is now ephemeral.** A `new` session is a dedicated connection for that single `exec`/`sftp_*` call and is closed automatically when the operation finishes (success, error, timeout or cancel). Persistent dedicated sessions remain available via `create_session`. This stops the repeated-`new` pattern from ballooning one host into a pile of lingering sessions (2026-11-22 debian-wsl incident: 1 session at 08:41 → 10 connected sessions by 09:36, all opened with explicit `session_strategy: "new"`).
+
+### Fixed
+- **The sidebar API and vendor routes returned `{"ok":false,"error":"forbidden"}` on DSH 0.3.** DSH 0.3 removed `connection.requestRejection`, so the fence fell through to `webStartup.trustedHosts` and the listener bind address — bare service reads cordis refuses without `inject` — leaving the trusted-host list empty and the decision loopback-only, which rejected every request through the reverse proxy. Admission now delegates to `connection.admit`, the documented replacement, and maps `{ rejection }` to 401/403/503; both routes declare `auth: 'anonymous'` explicitly (DSH 0.3 defaults to `required`) and keep their own fence. `admit` reads `connection.authentication` through the caller's scope, so `inject` now lists that service too.
+- **Timed-out or cancelled SFTP transfers no longer poison the session.** A `fastPut`/`fastGet` timeout used to leave the transfer orphaned on the session's SFTP channel — the session still looked `connected` while later SFTP operations hung. The channel is now destroyed on timeout/cancel and transparently reopened on the next use (`ensureSessionSftp`), both in the SSHManager tool and in the sidebar SFTP API.
+
 ## 0.5.2 — 2026-11-16
 
 ### Fixed

@@ -2,6 +2,21 @@
 
 [English](./CHANGELOG.md) | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.6.0 — 2026-11-22
+
+### 新增
+- **单主机会话预算。** 每台主机在单个项目内最多同时保留 3 个 live 会话；达到上限时回收最久未使用的空闲会话，若所有会话都在忙则直接拒绝并列出忙碌会话，而不是默默堆积连接。
+- **空闲会话回收器。** 无在途操作的会话空闲 10 分钟后自动关闭，断连的 tombstone 记录一并清除，注册表与 SSH Tunnel 面板不再无限积累孤儿会话。
+- **SSHManager 新增 `close_sessions_for_host` action**，一次调用关闭某台已授权主机的全部会话。
+- **`[ssh-session]` 结果尾注。** `exec`/`sftp_*` 结果回显会话 id、获取方式（reused / created / ephemeral）与该主机当前 live 会话数，让调用方看得见预算。
+
+### 变更
+- **`session_strategy: "new"` 改为临时连接。** `new` 现在表示为该次 `exec`/`sftp_*` 调用单开一条专用连接，操作结束（成功、出错、超时或取消）后自动关闭；需要长期独占会话仍用 `create_session`。该变更杜绝"反复传 new"把一台主机撑出大量滞留会话的模式（2026-11-22 debian-wsl 事故：08:41 时 1 个会话 → 09:36 时 10 个 connected 会话，全部由显式 `session_strategy: "new"` 创建）。
+
+### 修复
+- **DSH 0.3 上侧栏 API 与 vendor 路由报 `{"ok":false,"error":"forbidden"}`。** DSH 0.3 删除了 `connection.requestRejection`，围栏于是回退去读 `webStartup.trustedHosts` 与 listener 绑定地址——裸读未 `inject` 的服务会被 cordis 拒绝——信任主机列表为空、判定退化为仅限 loopback，经反向代理进来的请求全部被拒。现在准入委托给 `connection.admit`（官方指定替代品），把 `{ rejection }` 映射为 401/403/503；两条路由显式声明 `auth: 'anonymous'`（DSH 0.3 默认 `required`）并保留自己的围栏。`admit` 会以调用方作用域读取 `connection.authentication`，因此 `inject` 现在同时声明该服务。
+- **SFTP 传输超时/取消不再污染会话。** `fastPut`/`fastGet` 超时后，底层传输曾继续挂在会话的 SFTP 通道上——会话表面仍是 `connected`，后续 SFTP 操作却持续卡死。现在超时/取消时会销毁该通道，并在下次使用时经 `ensureSessionSftp` 自动重开；SSHManager 工具与侧栏 SFTP API 均已覆盖。
+
 ## 0.5.2 — 2026-11-16
 
 ### 修复

@@ -23,20 +23,23 @@ import {
 import {
   clampTimeoutMs,
   defaultTimeoutMsForAction,
+  findIdleExpiredSessions,
   findReusableLive,
   pickOldestTombstone,
+  planHostSessionAdmission,
   withTimeout,
   SSH_TIMEOUT_MIN_MS,
   SSH_TIMEOUT_MAX_MS,
   SSH_EXEC_DEFAULT_TIMEOUT_MS,
   SSH_SFTP_TRANSFER_TIMEOUT_MS,
+  SSH_IDLE_TTL_MS,
   SSH_STATUS_CONNECTED,
   SSH_STATUS_DISCONNECTED,
   disconnectedSessionError,
   kbiUnsupportedError,
 } from '../lib/shared/session-policy.js'
 import { createSessionRegistry } from '../lib/session.js'
-import { isLoopbackHostname, isWildcardHost, isTrustedRequest, apiTrustDecision } from '../lib/shared/http-trust.js'
+import { isLoopbackHostname, apiTrustDecision } from '../lib/shared/http-trust.js'
 import {
   findExistingHostByEndpoint,
   readJsonFile,
@@ -133,77 +136,36 @@ test('http-trust: 0.0.0.0 is not loopback', () => {
   assert.equal(isLoopbackHostname('0.0.0.0'), false)
 })
 
-test('apiTrustDecision: connection service is authoritative when mounted', () => {
+test('apiTrustDecision: delegates admission to connection.admit', () => {
+  // DSH 0.3 removed connection.requestRejection; admit answers `{ peer }` or
+  // `{ rejection }`. The plugin only maps that verdict to its JSON error shape.
+  const req = { headers: { host: 'dsh.example.com' } }
+  const conn = (verdict) => ({ admit: () => verdict })
+  assert.equal(apiTrustDecision({ connection: conn({ peer: {} }) }, req), undefined)
+  assert.equal(apiTrustDecision({ connection: conn({ rejection: 401 }) }, req), 401)
+  assert.equal(apiTrustDecision({ connection: conn({ rejection: 403 }) }, req), 403)
+  assert.equal(apiTrustDecision({ connection: conn({ rejection: 503 }) }, req), 503)
+})
+
+test('apiTrustDecision: a broken admission fails closed', () => {
   const req = { headers: { host: '127.0.0.1:3080' } }
-  const conn = (verdict) => ({ requestRejection: () => verdict })
-  assert.equal(apiTrustDecision({ connection: conn(undefined) }, req), undefined)
-  assert.equal(apiTrustDecision({ connection: conn(401) }, req), 401)
-  assert.equal(apiTrustDecision({ connection: conn(403) }, req), 403)
+  const throwing = { connection: { admit: () => { throw new Error('boom') } } }
+  const shapeless = { connection: { admit: () => undefined } }
+  assert.equal(apiTrustDecision(throwing, req), 503)
+  assert.equal(apiTrustDecision(shapeless, req), 503)
 })
 
-test('apiTrustDecision: webStartup trustedHosts fence when connection is absent', () => {
-  // Same explicit port on Host and Origin (the S1 rule: origin port must
-  // equal the request port, so same-hostname-different-port cannot pass).
-  const req = { headers: { host: 'dsh.example.com:8443', origin: 'https://dsh.example.com:8443' } }
-  const evil = { headers: { host: 'dsh.example.com:8443', origin: 'https://evil.example' } }
-  const evilPort = { headers: { host: 'dsh.example.com:8443', origin: 'https://dsh.example.com:9999' } }
-  assert.equal(apiTrustDecision({ webStartup: { trustedHosts: ['dsh.example.com'] } }, req), undefined)
-  assert.equal(apiTrustDecision({ webStartup: { trustedHosts: ['dsh.example.com'] } }, evil), 403)
-  assert.equal(apiTrustDecision({ webStartup: { trustedHosts: ['dsh.example.com'] } }, evilPort), 403)
-  // No trusted hosts configured -> the layer admits nothing.
-  assert.equal(apiTrustDecision({ webStartup: { trustedHosts: [] } }, req), 403)
-})
-
-test('isTrustedRequest: same-hostname cross-port origin is rejected (S1)', () => {
-  const req = { headers: { host: 'dsh.example.com:3080', origin: 'http://dsh.example.com:9999' } }
-  assert.equal(isTrustedRequest(req, ['dsh.example.com']), false)
-  const samePort = { headers: { host: 'dsh.example.com:3080', origin: 'http://dsh.example.com:3080' } }
-  assert.equal(isTrustedRequest(samePort, ['dsh.example.com']), true)
-  const hostWithPort = { headers: { host: 'dsh.example.com:3080', origin: 'http://dsh.example.com:3080' } }
-  assert.equal(isTrustedRequest(hostWithPort, ['dsh.example.com:3080']), true)
-})
-
-test('apiTrustDecision: listener bind address is a fallback authority (fork issue #7)', () => {
-  // LAN deployment: dsh web started with --host 192.168.1.10 --port 3092
-  // and no --trusted-host. The bind address must admit same-host
-  // requests; wildcard binds authorize nothing.
-  const ctx = { webStartup: { host: '192.168.1.10', port: 3092, trustedHosts: [] } }
-  const lanReq = { headers: { host: '192.168.1.10:3092', origin: 'http://192.168.1.10:3092' } }
-  const lanNoOrigin = { headers: { host: '192.168.1.10:3092' } }
-  const evil = { headers: { host: '192.168.1.10:3092', origin: 'http://evil.example' } }
-  assert.equal(apiTrustDecision(ctx, lanReq), undefined)
-  assert.equal(apiTrustDecision(ctx, lanNoOrigin), undefined)
-  assert.equal(apiTrustDecision(ctx, evil), 403)
-  // Wildcard bind never becomes an authority.
-  const wildcardCtx = { webStartup: { host: '0.0.0.0', port: 3080, trustedHosts: [] } }
-  const remote = { headers: { host: 'dsh.example.com:3080' } }
-  assert.equal(apiTrustDecision(wildcardCtx, remote), 403)
-  // Explicit --trusted-host still works alongside the bind address.
-  // (Host and Origin must carry the same explicit port per the S1 rule.)
-  const bothCtx = { webStartup: { host: '192.168.1.10', port: 3092, trustedHosts: ['vpn.example.com'] } }
-  assert.equal(apiTrustDecision(bothCtx, { headers: { host: 'vpn.example.com:8443', origin: 'https://vpn.example.com:8443' } }), undefined)
-  assert.equal(apiTrustDecision(bothCtx, { headers: { host: 'vpn.example.com:8443', origin: 'https://vpn.example.com:9999' } }), 403)
-})
-
-test('apiTrustDecision: loopback-only last resort without connection/webStartup', () => {
+test('apiTrustDecision: loopback-only last resort when admit is absent', () => {
   const loop = { headers: { host: '127.0.0.1:3080' } }
   const loopSameOrigin = { headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' } }
   const loopCrossOrigin = { headers: { host: '127.0.0.1:3080', origin: 'http://evil.example' } }
   const remote = { headers: { host: 'dsh.example.com' } }
   const wildcard = { headers: { host: '0.0.0.0:3080' } }
-  assert.equal(apiTrustDecision({}, loop), undefined)
+  assert.equal(apiTrustDecision({ connection: {} }, loop), undefined)
   assert.equal(apiTrustDecision({}, loopSameOrigin), undefined)
   assert.equal(apiTrustDecision({}, loopCrossOrigin), 403)
   assert.equal(apiTrustDecision({}, remote), 403)
   assert.equal(apiTrustDecision({}, wildcard), 403)
-})
-
-test('apiTrustDecision: connection missing but method present still uses connection', () => {
-  // A connection object without requestRejection is not the fence owner;
-  // fall through to webStartup/loopback rather than calling a broken shape.
-  const loop = { headers: { host: '127.0.0.1:3080' } }
-  assert.equal(apiTrustDecision({ connection: {} }, loop), undefined)
-  assert.equal(apiTrustDecision({ connection: { requestRejection: 'not-a-function' } }, loop), undefined)
 })
 
 test('constrainToWorkspace rejects outbound symlink', () => {
@@ -652,6 +614,168 @@ test('vendor: unknown or traversing names are rejected', () => {
   assert.equal(isVendorAssetAllowed('xterm.js/../'), false)
   assert.throws(() => resolveVendorAsset('../../etc/passwd'), /not allowed/)
   assert.throws(() => resolveVendorAsset(''), /not allowed/)
+})
+
+/* ------------------------------------------------------------------ *
+ * Incident 29e6 (2026-11-22): one host ballooned to 10 live sessions  *
+ * because a tool caller passed session_strategy:"new" 508 times.      *
+ * Budget: per-host cap with LRU eviction, idle reaper, ephemeral new. *
+ * ------------------------------------------------------------------ */
+
+function makeFakeClient() {
+  return {
+    on() {},
+    once() {},
+    removeListener() {},
+    end() {},
+    sftp(cb) { cb(null, { end() {} }) },
+    exec(cmd, cb) { cb(new Error('no exec in offline test')) },
+    shell(opts, cb) { cb(new Error('no shell in offline test')) },
+  }
+}
+
+function makeGrowableRegistry() {
+  return createSessionRegistry({
+    connectClient: async () => makeFakeClient(),
+    loadSecrets: () => ({ byHostId: {} }),
+    getPrompt: () => undefined,
+    getHostById: (id) => ({ id, name: 'H', host: '1.2.3.4', port: 22, username: 'root', authType: 'password' }),
+    isHostAuthorized: () => true,
+  })
+}
+
+const BUDGET_HOST = { id: 'h1', name: 'H1', host: '1.2.3.4', port: 22, username: 'root', authType: 'password' }
+
+async function createOne(registry, key, title) {
+  const r = await registry.createLiveSession({ host: BUDGET_HOST, projectPathKey: key, title, sftpEnabled: true })
+  assert.equal(r.ok, true)
+  return r.session.session_id
+}
+
+test('policy: admission allows under cap, evicts LRU idle at cap, refuses when busy', () => {
+  const now = 1_000_000
+  const mk = (id, at, inFlight) => ({ id, createdAt: at, updatedAt: at, inFlight, closing: false, status: SSH_STATUS_CONNECTED, running: true })
+  assert.equal(planHostSessionAdmission([mk('a', 1, 0)], { maxLive: 3, now, minAgeMs: 10_000 }).action, 'allow')
+  const evict = planHostSessionAdmission([mk('a', 100, 0), mk('b', 200, 0), mk('c', 300, 0)], { maxLive: 3, now, minAgeMs: 10_000 })
+  assert.equal(evict.action, 'evict')
+  assert.equal(evict.evict.id, 'a')
+  const refuse = planHostSessionAdmission([mk('a', 100, 1), mk('b', 200, 1), mk('c', 300, 1)], { maxLive: 3, now, minAgeMs: 10_000 })
+  assert.equal(refuse.action, 'refuse')
+  assert.equal(refuse.busy.length, 3)
+  // A just-created session is "about to be busy": never an eviction target.
+  const fresh = planHostSessionAdmission(
+    [mk('a', now - 100, 0), mk('b', now - 100, 0), mk('c', now - 100, 0)],
+    { maxLive: 3, now, minAgeMs: 10_000 },
+  )
+  assert.equal(fresh.action, 'refuse')
+})
+
+test('policy: idle reaper picks expired idle live + tombstones, skips busy/reconnecting/fresh', () => {
+  const now = 1_000_000_000
+  const old = now - SSH_IDLE_TTL_MS - 1000
+  const sessions = [
+    { id: 'expired-live', status: SSH_STATUS_CONNECTED, running: true, inFlight: 0, closing: false, createdAt: old, updatedAt: old },
+    { id: 'busy', status: SSH_STATUS_CONNECTED, running: true, inFlight: 1, closing: false, createdAt: old, updatedAt: old },
+    { id: 'fresh', status: SSH_STATUS_CONNECTED, running: true, inFlight: 0, closing: false, createdAt: now, updatedAt: now },
+    { id: 'reconnecting', status: 'reconnecting', running: false, inFlight: 0, closing: false, createdAt: old, updatedAt: old },
+    { id: 'tombstone', status: SSH_STATUS_DISCONNECTED, running: false, inFlight: 0, closing: false, createdAt: old, updatedAt: old },
+  ]
+  const victims = findIdleExpiredSessions(sessions, { now, ttlMs: SSH_IDLE_TTL_MS })
+  assert.deepEqual(victims.map((s) => s.id).sort(), ['expired-live', 'tombstone'])
+})
+
+test('registry: 4th session for a host evicts the LRU idle one', async () => {
+  const registry = makeGrowableRegistry()
+  const key = '/workspace/DSH-plugin'
+  const a = await createOne(registry, key, 'a')
+  const b = await createOne(registry, key, 'b')
+  const c = await createOne(registry, key, 'c')
+  // Age the sessions past the eviction min-age; "a" is the LRU one.
+  const old = Date.now() - 60_000
+  for (const [i, id] of [a, b, c].entries()) {
+    registry.get(id).createdAt = old
+    registry.get(id).updatedAt = old + i * 1000
+  }
+  const d = await createOne(registry, key, 'd')
+  assert.equal(registry.sessions.size, 3)
+  assert.equal(registry.sessions.has(a), false, 'LRU idle session evicted')
+  assert.equal(registry.sessions.has(b), true)
+  assert.equal(registry.sessions.has(c), true)
+  assert.equal(registry.sessions.has(d), true)
+})
+
+test('registry: parallel create burst admits at most the per-host budget', async () => {
+  const registry = makeGrowableRegistry()
+  const key = '/workspace/DSH-plugin'
+  const results = await Promise.allSettled([
+    createOne(registry, key, 'p1'),
+    createOne(registry, key, 'p2'),
+    createOne(registry, key, 'p3'),
+    createOne(registry, key, 'p4'),
+    createOne(registry, key, 'p5'),
+  ])
+  const okCount = results.filter((r) => r.status === 'fulfilled').length
+  const rejected = results.filter((r) => r.status === 'rejected')
+  assert.equal(okCount, 3)
+  assert.equal(rejected.length, 2)
+  for (const r of rejected) assert.match(r.reason.message, /busy live sessions/)
+  assert.equal(registry.sessions.size, 3)
+})
+
+test('registry: 4th session refused while every held session is busy', async () => {
+  const registry = makeGrowableRegistry()
+  const key = '/workspace/DSH-plugin'
+  for (const t of ['a', 'b', 'c']) await createOne(registry, key, t)
+  for (const s of registry.sessions.values()) s.inFlight = 1
+  await assert.rejects(() => createOne(registry, key, 'd'), /busy live sessions/)
+})
+
+test('registry: different hosts do not share the budget', async () => {
+  const registry = makeGrowableRegistry()
+  const key = '/workspace/DSH-plugin'
+  for (const t of ['a', 'b', 'c']) await createOne(registry, key, t)
+  const r = await registry.createLiveSession({
+    host: { ...BUDGET_HOST, id: 'h2', name: 'H2' },
+    projectPathKey: key,
+    title: 'other',
+    sftpEnabled: true,
+  })
+  assert.equal(r.ok, true)
+})
+
+test('registry: reapIdleSessions closes expired idle sessions and drops tombstones', async () => {
+  const registry = makeGrowableRegistry()
+  const key = '/workspace/DSH-plugin'
+  const keep = await createOne(registry, key, 'keep')
+  const stale = await createOne(registry, key, 'stale')
+  // The reaper keys on the LATER of createdAt/updatedAt, so both must be
+  // pushed past the TTL (createLiveSession stamps createdAt = now).
+  const expired = Date.now() - SSH_IDLE_TTL_MS - 1000
+  registry.get(stale).createdAt = expired
+  registry.get(stale).updatedAt = expired
+  const tomb = liveRec('tomb', 'h9', key)
+  tomb.status = SSH_STATUS_DISCONNECTED
+  tomb.running = false
+  tomb.createdAt = expired
+  tomb.updatedAt = expired
+  registry.sessions.set('tomb', tomb)
+  const r = registry.reapIdleSessions()
+  assert.equal(r.reaped, 2)
+  assert.equal(registry.sessions.has(keep), true)
+  assert.equal(registry.sessions.has(stale), false)
+  assert.equal(registry.sessions.has('tomb'), false)
+})
+
+test('registry: ensureSessionSftp reopens the channel after invalidation', async () => {
+  const registry = makeGrowableRegistry()
+  const key = '/workspace/DSH-plugin'
+  const id = await createOne(registry, key, 's')
+  const rec = registry.get(id)
+  const first = rec.sftp
+  rec.sftp = null
+  const reopened = await registry.ensureSessionSftp(rec)
+  assert.notEqual(reopened, first)
+  assert.equal(rec.sftp, reopened)
 })
 
 await Promise.all(pending)

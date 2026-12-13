@@ -22,8 +22,8 @@ This package is a **DSH-native implementation** (Cordis host/client plugin, `dsh
 
 ## Requirements
 
-- DSH **0.2.1-rc.1+** (`webRuntime` is gone; pin **0.4.6** on older hosts)
-- **dsh-better-sidebar v0.28** (HTTP admission uses `ctx.connection.requestRejection`, same as better-sidebar)
+- DSH **0.2.2-rc.5+ / 0.3.0+** (HTTP admission delegates to `ctx.connection.admit`; DSH 0.3 removed `requestRejection`, and bare `webRuntime`/`webStartup` reads are unreachable without `inject`)
+- **dsh-better-sidebar v0.28+** (tab shell; route admission belongs to DSH's Connection service)
 - Node.js 18+  
 - Network access to your SSH targets  
 
